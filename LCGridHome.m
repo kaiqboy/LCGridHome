@@ -3142,8 +3142,9 @@ static void LGPresentGrid(void) {
 
 static void LGInstallFloatButton(void) {
     if (LGFloatButton && LGFloatButton.window) return;
-    UIViewController *top = LGTopViewController();
-    UIWindow *window = top.view.window;
+    // v65：悬浮按钮只属于 LC 主窗口——别用 LGTopViewController() 的
+    // 窗口，微珠设置打开时它才是 key window，按钮会落进人家的窗口。
+    UIWindow *window = LGHostWindow();
     if (!window) return;
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
     btn.frame = CGRectMake(window.bounds.size.width - 60, window.bounds.size.height * 0.55, 46, 46);
@@ -5367,8 +5368,13 @@ static BOOL LGOnSourcesTab(UITabBar *bar) {
 }
 
 static BOOL LGMountSourceOverlay(void) {
-    UIWindow *w = LGKeyWindow();
-    if (!w.rootViewController) return NO;
+    // v65：只挂 LC 主窗口，绝不能用 LGKeyWindow()——微珠设置是自己
+    // 的 UIWindow（level +90、根是它自己的导航控制器），打开它时它
+    // 才是 key window；v64 之前源 tick 每 0.1 秒把 LGSrcNav（一个导航
+    // 控制器）挂进微珠的导航控制器里，父级导航栏被顶掉，二级界面的
+    // 返回键和标题一起丢失。LGHostWindow() 只认根子树带标签栏的 LC
+    // 主窗口，别的窗口永远不会被当成挂载点。
+    UIWindow *w = LGHostWindow();
     // v55：按原生架构，覆盖层直接挂在窗口的根控制器（托管 LCTabView
     // 的 UIHostingController）下面——它的安全区是对的（54），导航栏
     // 自然落在状态栏下方。之前找的那个 UITabBarController 是
