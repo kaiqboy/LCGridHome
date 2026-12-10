@@ -2895,7 +2895,7 @@ static void LGReshowGrid(NSSet *now) {
 // 网格又有自己的，两个同屏就是重复（从别的标签页切回来时 SwiftUI 会
 // 把原搜索栏重新装上，实测出现双搜索栏）。网格显示期间把原搜索控制器
 // 从 navigationItem 上摘掉暂存，网格让路/切回原列表时原样装回；切标签
-// 回来被 SwiftUI 重装的，监视 tick 会在 0.35 秒内再次摘掉。
+// 回来被 SwiftUI 重装的，监视 tick 会在 0.2 秒内再次摘掉。
 // iOS 17 上光摘控制器不够：界面重现（启动、从后台切回）时 SwiftUI 先
 // 把搜索栏装回来，摘除要等下一轮 tick，中间闪出双搜索栏（录屏实证，
 // 约 0.3 秒）。故再加视图层兜底：网格所在导航栏里出现的可见搜索栏
@@ -2974,7 +2974,7 @@ static void LGEnforceOriginalSearchHidden(BOOL hidden) {
 // 已装 App 指纹：两个 Applications 根目录下每个 .app 条目名 + 其
 // LCAppInfo.plist 修改时间。在别处（原列表、设置页、借用菜单）安装、
 // 卸载或原地更新 App，指纹都会变，监视 tick 据此自动刷新网格，不必
-// 等用户下拉。读目录 + stat 开销很小，0.35 秒一轮无压力。
+// 等用户下拉。读目录 + stat 开销很小，0.2 秒一轮无压力。
 static NSString *LGAppsFingerprint(void) {
     const char *raw = getenv("LC_HOME_PATH");
     NSString *home = (raw && raw[0]) ? [NSString stringWithUTF8String:raw] : nil;
@@ -3077,7 +3077,16 @@ static void LGWatchTick(void) {
             LGSubtreeSnapshot = now;
         }
     } else if (LGAutoHidden) {
-        if (LGYieldCleared()) {
+        // v67：回 App 列表立刻还网格，不等让路控制器滑出——pop 动画
+        // 一开始栈顶就已回到网格父级，这时还网格能跟着返回动画一起
+        // 露出来；等 LGYieldCleared 或两轮干净才还，原列表会先闪一下
+        // 再跳回网格（lian 2026-12-10 23:30）。
+        UINavigationController *backNav = nil;
+        for (UIViewController *p = LGGrid.parentViewController; p; p = p.parentViewController)
+            if ([p isKindOfClass:UINavigationController.class]) { backNav = (UINavigationController *)p; break; }
+        if (backNav && backNav.topViewController == LGGrid.parentViewController) {
+            LGReshowGrid(now);
+        } else if (LGYieldCleared()) {
             LGReshowGrid(now);
         } else if (lcUI) {
             LGClearStreak = 0;
@@ -3085,10 +3094,18 @@ static void LGWatchTick(void) {
             LGReshowGrid(now);
         }
     }
+    // v66：诊断只在用户正看着 App 列表时才弹——切到设置等页时网格被
+    // 藏起是正常的（设置页推进同一导航栈、是网格父级的兄弟），这时弹
+    // 诊断是误报（lian 2026-12-10 23:19 点设置触发）。只在 App 列表
+    // 是栈顶时，才算「该显示却被藏起」。
+    UINavigationController *diagNav = nil;
+    for (UIViewController *p = LGGrid.parentViewController; p; p = p.parentViewController)
+        if ([p isKindOfClass:UINavigationController.class]) { diagNav = (UINavigationController *)p; break; }
+    BOOL onAppList = diagNav && diagNav.topViewController == LGGrid.parentViewController;
     // v47 一次性诊断：自动显示明明开着、启动 6 秒后网格仍被监视器藏着
     // 时弹一次，把现场（父级/导航/让路原因）打出来，截图回传一次定因
     if (!LGGridDiagShown && LGDidAutoPresent && LGGrid.view.hidden && LGAutoHidden
-        && LGGridDiagBase > 0 && nowT - LGGridDiagBase > 6) {
+        && LGGridDiagBase > 0 && nowT - LGGridDiagBase > 6 && onAppList) {
         LGGridDiagShown = YES;
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         BOOL autoShow = [d objectForKey:LGPrefAutoShow] ? [d boolForKey:LGPrefAutoShow] : YES;
@@ -3098,9 +3115,7 @@ static void LGWatchTick(void) {
                 UIViewController *vc = (UIViewController *)[LGYieldVCs pointerAtIndex:i];
                 if (vc) [ys appendFormat:@"%@ ", NSStringFromClass(vc.class)];
             }
-            UINavigationController *nav = nil;
-            for (UIViewController *p = LGGrid.parentViewController; p; p = p.parentViewController)
-                if ([p isKindOfClass:UINavigationController.class]) { nav = (UINavigationController *)p; break; }
+            UINavigationController *nav = diagNav;
             UIViewController *top = LGTopViewController();
             if (top) LGShowAlert(top, @"LCGridHome 网格诊断",
                 [NSString stringWithFormat:@"自动显示：开\n网格：被监视器藏起\n父级：%@\n导航：%@\n让路原因：%@\n请截图发我。",
@@ -3113,7 +3128,7 @@ static void LGWatchTick(void) {
 
 static void LGStartWatcher(void) {
     if (LGWatchTimer) return;
-    LGWatchTimer = [NSTimer scheduledTimerWithTimeInterval:0.35 repeats:YES block:^(NSTimer *t) { LGWatchTick(); }];
+    LGWatchTimer = [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *t) { LGWatchTick(); }];
 }
 
 static UIViewController *LGTopViewController(void) {
@@ -5456,8 +5471,8 @@ static void LGRefreshInstallButtons(void) {
 static void LGSourceTick(void) {
     if (!LGIsHostUI()) return;
     if (!LGSrcTimer) {
-        // v57：源覆盖层改 0.1 秒快轮询——原来靠 0.35 秒的监视 tick，
-        // 点源标签页后原界面要闪最多 0.35 秒才被盖住。
+        // v57：源覆盖层改 0.1 秒快轮询——原来靠 0.2 秒的监视 tick，
+        // 点源标签页后原界面要闪最多 0.2 秒才被盖住。
         LGSrcTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { LGSourceTick(); }];
     }
     if (LGSrcInTick) return;
