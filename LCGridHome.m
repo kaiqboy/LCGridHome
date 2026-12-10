@@ -3502,7 +3502,8 @@ static void LGSrcFetchItem(NSMutableDictionary *item, BOOL force) {
     NSURL *url = item[@"url"];
     if ([item[@"loading"] boolValue]) return;
     NSTimeInterval last = [item[@"fetchedAt"] doubleValue];
-    if (!force && last > 0 && NSDate.timeIntervalSinceReferenceDate - last < 120
+    // v62：fetchedAt 统一按 timeIntervalSince1970 存（与缓存加载与显示一致）
+    if (!force && last > 0 && [[NSDate date] timeIntervalSince1970] - last < 120
         && item[@"source"] != NSNull.null) return;
     item[@"loading"] = @YES;
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url
@@ -3517,7 +3518,9 @@ static void LGSrcFetchItem(NSMutableDictionary *item, BOOL force) {
                     LGWriteSourceCache(url, data);
                     item[@"source"] = src;
                     item[@"error"] = @"";
-                    item[@"fetchedAt"] = @(NSDate.timeIntervalSinceReferenceDate);
+                    // v62：这里之前错写成 timeIntervalSinceReferenceDate（2001 纪元），
+                    // 显示按 1970 纪元读，差了 31 年，刚抓完的源全显示成 1995/12/10
+                    item[@"fetchedAt"] = @([[NSDate date] timeIntervalSince1970]);
                 } else if (item[@"source"] == NSNull.null) {
                     item[@"error"] = h ? [NSString stringWithFormat:@"HTTP %ld", (long)h.statusCode]
                                        : (err.localizedDescription ?: @"加载失败");
@@ -3545,12 +3548,16 @@ static NSDictionary<NSString *, NSString *> *LGInstalledVersions(void) {
 }
 
 static void LGRefreshInstallButtons(void);
-// v58：安装进行中的集合（bundle → 开始时间戳）。点「免费/更新」后按钮
-// 变「下载中」+ 转圈；装好（已装版本出现）或 10 分钟超时后由源 tick
-// 刷新回正常态。真实百分比拿不到——LC 的下载进度在 SwiftUI 的
+static UITabBar *LGFindTabBar(void);
+// v58：安装进行中的集合（bundle → 记录）。点「免费/更新」后按钮
+// 变「下载中」+ 转圈；装好或 10 分钟超时后由源 tick 刷新回正常态。
+// v61：记录里除了开始时间戳，还存目标版本号——「更新」时 App 本来
+// 就已装，只看「已装版本出现」会让 tick 在 0.1 秒后立刻把「下载中」
+// 摘掉（已装版本从一开始就存在）。完成判定改成「已装版本 ≥ 目标版本」。
+// 真实百分比拿不到——LC 的下载进度在 SwiftUI 的
 // DownloadHelper / installProgressPercentage 里，插件够不到；
 // 要看精确百分比可切到 App 标签页，LC 导航栏自带进度条。
-static NSMutableDictionary<NSString *, NSNumber *> *LGInstallingApps(void) {
+static NSMutableDictionary<NSString *, NSDictionary *> *LGInstallingApps(void) {
     static NSMutableDictionary *d;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
@@ -3560,14 +3567,53 @@ static BOOL LGIsInstalling(NSString *bundle) {
     return bundle.length && LGInstallingApps()[bundle] != nil;
 }
 
+// v63：切到 App 标签页（复刻 LC 原源页 install(app:) 先切页再发通知的做法）。
+// DataManager/SharedModel/selectedTab 是纯 Swift 类型，ObjC 够不到，只能
+// 走标签栏。v64 修正：直接改 tabBar.selectedItem 会抛
+// “Directly modifying a tab bar managed by a tab bar controller is not allowed”
+// （v63 闪退实证）——这只 tabBar 归 UITabBarController 管，必须经控制器
+// 切 selectedIndex；只有 delegate 不是控制器时才改 selectedItem + 调
+// didSelectItem（等同用户点了一次 App）。
+static void LGSwitchToAppsTab(void) {
+    UITabBar *bar = LGFindTabBar();
+    if (!bar || !bar.items.count) return;
+    UITabBarItem *appItem = nil;
+    for (UITabBarItem *it in bar.items) {
+        if ([(it.title ?: @"").lowercaseString isEqualToString:@"app"]) { appItem = it; break; }
+    }
+    if (!appItem && bar.items.count >= 2) appItem = bar.items[1]; // LC 固定顺序：源/App/模块/设置
+    if (!appItem || bar.selectedItem == appItem) return;
+    NSUInteger idx = [bar.items indexOfObject:appItem];
+    if (idx == NSNotFound) return;
+    id del = bar.delegate;
+    if ([del isKindOfClass:UITabBarController.class]) {
+        ((UITabBarController *)del).selectedIndex = idx;
+        return;
+    }
+    bar.selectedItem = appItem;
+    if (del && [del respondsToSelector:@selector(tabBar:didSelectItem:)]) {
+        [del tabBar:bar didSelectItem:appItem];
+    }
+}
+
 // 与 LC 源页点安装完全相同的一步；装好后指纹变化会让网格自动重扫，
 // 本界面的按钮状态在 viewWillAppear 时按最新已装版本刷新。
 static void LGInstallSourceApp(NSDictionary *app) {
     NSURL *url = [NSURL URLWithString:LGString(app[@"downloadURL"])];
     if (!url) return;
     NSString *bid = LGString(app[@"bundle"]);
-    if (bid.length) LGInstallingApps()[bid] = @([[NSDate date] timeIntervalSince1970]);
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"InstallAppNotification" object:@{ @"url": url }];
+    if (bid.length) LGInstallingApps()[bid] = @{ @"started": @([[NSDate date] timeIntervalSince1970]), @"version": LGString(app[@"version"]) };
+    // v63：同包名 App 已装时，先切到 App 标签页，0.5 秒后再发
+    // InstallAppNotification——照 LC 原源页 install(app:) 的做法。LC 的
+    // 替换确认弹窗是挂在 App 列表（LCAppListView）的 SwiftUI alert，源
+    // 标签页不切过去它弹不出来，安装会卡在等用户选择、源界面只剩
+    // 「下载中」一直转。原先 LC 源页就是这么做的（切 App 页再发通知），
+    // 所以原先的源界面有这个弹窗。新装（同包名未装）不用弹窗，不切页。
+    BOOL needChoice = bid.length && LGInstalledVersions()[bid] != nil;
+    if (needChoice) LGSwitchToAppsTab();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(needChoice ? 0.5 : 0) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"InstallAppNotification" object:@{ @"url": url }];
+    });
     // 点下去这一页立刻刷成「下载中」，不用等 0.1 秒 tick
     LGRefreshInstallButtons();
 }
@@ -5446,13 +5492,19 @@ static void LGSourceTick(void) {
         }
         if (LGSrcList && LGSrcOverlayShown && LGSrcSyncWithDefaults()) [LGSrcList.tableView reloadData];
         // v58：安装完成/超时后刷新按钮（下载中 → 已安装 / 回到免费）
+        // v61：完成按「已装版本 ≥ 目标版本」判，不能只看「已装版本出现」——
+        // 「更新」时 App 本来就已装，旧判定会在 0.1 秒后立刻摘掉「下载中」。
         if (LGInstallingApps().count) {
             NSDictionary *inst = LGInstalledVersions();
             NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
             BOOL changed = NO;
             for (NSString *bid in [LGInstallingApps().allKeys copy]) {
-                NSTimeInterval started = [LGInstallingApps()[bid] doubleValue];
-                if (inst[bid] || now - started > 600) { [LGInstallingApps() removeObjectForKey:bid]; changed = YES; }
+                NSDictionary *rec = LGInstallingApps()[bid];
+                NSTimeInterval started = [rec[@"started"] doubleValue];
+                NSString *target = LGString(rec[@"version"]);
+                NSString *cur = LGString(inst[bid]);
+                BOOL done = (cur.length && (!target.length || LGCompareVersion(cur, target) != NSOrderedAscending)) || (now - started > 600);
+                if (done) { [LGInstallingApps() removeObjectForKey:bid]; changed = YES; }
             }
             if (changed) LGRefreshInstallButtons();
         }
